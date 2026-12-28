@@ -25,6 +25,7 @@ Usage:
 import argparse
 import dataclasses
 import datetime
+import http.client
 import json
 import os
 import random
@@ -164,7 +165,8 @@ def fetch_hf_paper_by_id(arxiv_id: str, *, strict: bool = False) -> dict:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())
             if not isinstance(data, dict) or any(
-                not isinstance(data.get(k) or "", str) for k in ("githubRepo", "projectPage")
+                data.get(k) is not None and not isinstance(data[k], str)
+                for k in ("githubRepo", "projectPage")
             ):
                 raise ValueError(f"Invalid HF metadata for {arxiv_id}")
             return data
@@ -172,7 +174,7 @@ def fetch_hf_paper_by_id(arxiv_id: str, *, strict: bool = False) -> dict:
         if strict and exc.code != 404:
             raise
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         if strict:
             raise
         return {}
@@ -207,7 +209,7 @@ def refresh_missing_links(db: dict[str, Paper]) -> int:
             try:
                 enrich_with_hf_paper(paper, strict=True)
                 break
-            except OSError as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 if isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429:
                     raise
                 if attempt == 2:
@@ -364,15 +366,17 @@ def fetch_hf_daily(limit: int = 50) -> dict[str, int]:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read())
+        if not isinstance(data, list):
+            raise ValueError("expected a list of daily papers")
     except Exception as e:
         print(f"[WARN] HuggingFace API access failed: {e}")
         return {}
 
     hf_map = {}
     for rank, item in enumerate(data, start=1):
-        paper = item.get("paper", {})
-        pid   = paper.get("id", "")   # e.g. "2403.12345"
-        if pid:
+        paper = item.get("paper") if isinstance(item, dict) else None
+        pid = paper.get("id") if isinstance(paper, dict) else None
+        if isinstance(pid, str) and pid:
             hf_map[pid] = rank
     return hf_map
 
@@ -391,7 +395,7 @@ def _paper_to_dict(p: Paper) -> dict:
 
 def _paper_from_dict(d: dict) -> Paper:
     # Backward compat: old DB entries may lack paper_id/source/venue fields
-    if "paper_id" not in d or not d.get("paper_id"):
+    if "paper_id" not in d or d["paper_id"] == "":
         d["paper_id"] = make_paper_id("arxiv", d["arxiv_id"])
     if "source" not in d:
         d["source"] = "arxiv"
@@ -426,6 +430,10 @@ def _validate_paper(key: str, p: Paper) -> None:
             valid = isinstance(value, str)
         if not valid:
             raise ValueError(f"invalid {name} in {key!r}")
+    if key != p.paper_id:
+        raise ValueError(f"DB key {key!r} does not match paper ID {p.paper_id!r}")
+    if p.paper_id.startswith("arxiv:") and p.paper_id != make_paper_id("arxiv", p.arxiv_id):
+        raise ValueError(f"inconsistent arXiv ID in {key!r}")
 
 
 def load_db(db_path: str = DB_DEFAULT_PATH) -> dict[str, Paper]:
@@ -447,6 +455,9 @@ def load_db(db_path: str = DB_DEFAULT_PATH) -> dict[str, Paper]:
             if not isinstance(d, dict):
                 raise ValueError(f"invalid record {key!r}")
             p = _paper_from_dict(d)
+            # Only an exact legacy arXiv key may be upgraded on read.
+            if key == p.arxiv_id and p.arxiv_id:
+                key = make_paper_id("arxiv", p.arxiv_id)
             _validate_paper(key, p)
             if p.paper_id in result:
                 raise ValueError(f"duplicate paper ID in {key!r}")
@@ -465,8 +476,6 @@ def save_db(papers: dict[str, Paper], db_path: str = DB_DEFAULT_PATH) -> None:
     raw = {}
     for pid, paper in papers.items():
         _validate_paper(pid, paper)
-        if pid != paper.paper_id:
-            raise ValueError(f"DB key {pid!r} does not match paper ID {paper.paper_id!r}")
         raw[pid] = _paper_to_dict(paper)
     tmp_path = None
     try:

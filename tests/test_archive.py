@@ -3,6 +3,7 @@ import dataclasses
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import IncompleteRead
 from pathlib import Path
 import runpy
 import sys
@@ -52,9 +53,13 @@ class ArchiveTests(unittest.TestCase):
         one = dataclasses.asdict(paper("1"))
         records = [
             '{"a":', "[]", '{"a": {}, "a": {}}',
-            json.dumps({"a": one, "b": one}),
-            json.dumps({"a": one, "b": {**one, "paper_id": "arxiv:2", "bad": 2}}),
-            json.dumps({"a": {**one, "matched_categories": "HF-Hot"}}),
+            json.dumps({"1": one, "arxiv:1": one}),
+            json.dumps({"arxiv:1": one, "arxiv:2": {**one, "paper_id": "arxiv:2", "bad": 2}}),
+            json.dumps({"arxiv:1": {**one, "matched_categories": "HF-Hot"}}),
+            json.dumps({"arxiv:2": one}),
+            json.dumps({"2": one}),
+            json.dumps({"arxiv:1": {**one, "arxiv_id": "2"}}),
+            json.dumps({"arxiv:1": {**one, "paper_id": False}}),
         ]
         for raw in records:
             for opts in ([], ["--update-paper-links"]):
@@ -158,6 +163,41 @@ class ArchiveTests(unittest.TestCase):
             request.assert_called_once()
         self.assertEqual(self.db.read_bytes(), original)
         self.assertEqual(self.readme.read_text(), "unchanged")
+
+    def test_incomplete_hf_response_is_optional_daily_and_retried_weekly(self):
+        entry = paper("1")
+        with patch("urllib.request.urlopen", side_effect=IncompleteRead(b"{")) as request, patch("time.sleep"):
+            self.assertEqual(radar.fetch_hf_paper_by_id("1"), {})
+            request.reset_mock()
+            with redirect_stdout(io.StringIO()), self.assertRaises(IncompleteRead):
+                radar.refresh_missing_links({entry.paper_id: entry})
+            self.assertEqual(request.call_count, 3)
+
+    def test_malformed_link_metadata_is_rejected_in_strict_mode(self):
+        with patch("urllib.request.urlopen") as request:
+            request.return_value.__enter__.return_value.read.return_value = b'{"githubRepo": []}'
+            with self.assertRaisesRegex(ValueError, "Invalid HF metadata"):
+                radar.fetch_hf_paper_by_id("1", strict=True)
+
+    def test_incomplete_ranking_entries_do_not_renumber_valid_papers(self):
+        with patch("urllib.request.urlopen") as request:
+            request.return_value.__enter__.return_value.read.return_value = (
+                b'[{"paper": null}, {"paper": {"id": "42"}}]'
+            )
+            self.assertEqual(radar.fetch_hf_daily(), {"42": 2})
+
+    def test_malformed_ranking_saves_weekly_links_without_replacing_pages(self):
+        radar.save_db({"arxiv:1": paper("1")}, self.db)
+        with (
+            patch.object(radar, "fetch_hf_paper_by_id", return_value={"githubRepo": "https://example.org/new"}),
+            patch("urllib.request.urlopen") as request,
+            patch("time.sleep"),
+        ):
+            request.return_value.__enter__.return_value.read.return_value = b'{"error": "unavailable"}'
+            self.run_cli("--update-paper-links")
+        self.assertEqual(radar.load_db(self.db)["arxiv:1"].code_url, "https://example.org/new")
+        self.assertEqual(self.readme.read_text(), "unchanged")
+        self.assertEqual(self.pages.read_text(), "unchanged")
 
     def test_failed_sweep_preserves_db_including_earlier_records(self):
         radar.save_db({"arxiv:1": paper("1"), "arxiv:2": paper("2")}, self.db)
