@@ -74,7 +74,8 @@ categories:
 
 # ─────────────────────────────────────────────────
 # HuggingFace Daily Papers filter (optional)
-# Papers with any of these keywords in title/abstract are included as HF hot
+# Match any keyword in title/abstract, ignoring case, before limiting HF Hot rows.
+# This only filters the HF Hot sections on the README and GitHub Pages.
 # Leave empty to show all HF daily papers
 # ─────────────────────────────────────────────────
 hf_filter_keywords:
@@ -132,7 +133,7 @@ conferences:
 # Collection settings
 # ─────────────────────────────────────────────────
 settings:
-  max_results_per_category: 20    # max arXiv papers per category (latest N, no date filter)
+  max_results_per_category: 20    # latest N per arXiv category, within --days if supplied
   hf_daily_limit: 50              # max HF daily papers to fetch
   arxiv_delay_seconds: 5          # pause before each arXiv request; CI shared IPs often need >3s
   arxiv_retry_attempts: 4         # retries after HTTP 429 rate limiting

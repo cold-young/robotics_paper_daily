@@ -5,7 +5,7 @@ Improvements over cold-young/robotics_paper_daily:
   1. Cross-category deduplication by arXiv ID
   2. HuggingFace Daily Papers integration
   3. Relevance score-based sorting
-  4. Papers With Code API integration (auto code link collection)
+  4. Hugging Face Papers API integration (auto code link collection)
   5. Full config.yaml compatibility
   6. Cumulative DB (docs/papers_db.json)
      - New papers accumulate daily; oldest papers are pruned
@@ -14,19 +14,23 @@ Improvements over cold-young/robotics_paper_daily:
      CVF Open Access: CVPR, RSS proceedings)
 
 Usage:
-    python paper_radar.py                  # collect today, accumulate into DB
-    python paper_radar.py --days 3         # collect last 3 days
+    python paper_radar.py                  # collect latest papers, accumulate into DB
+    python paper_radar.py --days 3         # limit arXiv category searches to the last 72 hours
     python paper_radar.py --reset-db       # reset DB and collect fresh
     python paper_radar.py --output my.md   # specify output file
     python paper_radar.py --conferences    # include conference papers (OpenReview)
+    python paper_radar.py --update-paper-links  # refresh missing links without pruning
 """
 
-import re
-import time
-import json
-import random
 import argparse
+import dataclasses
 import datetime
+import json
+import os
+import random
+import re
+import tempfile
+import time
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -35,7 +39,6 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
 
-import dataclasses
 import yaml   # pip install pyyaml
 import arxiv  # pip install arxiv
 
@@ -142,7 +145,7 @@ def _arxiv_backoff_seconds(attempt: int, backoff_seconds: tuple[float, ...]) -> 
     return backoff_seconds[-1]
 
 
-def fetch_hf_paper_by_id(arxiv_id: str) -> dict:
+def fetch_hf_paper_by_id(arxiv_id: str, *, strict: bool = False) -> dict:
     """
     Query HuggingFace Papers API for a single paper's code info.
     Example response (subset):
@@ -153,22 +156,33 @@ def fetch_hf_paper_by_id(arxiv_id: str) -> dict:
         "githubStars": 6870,
         "projectPage": "https://..."
       }
-    Returns empty dict on failure or 404 (paper not indexed on HF).
+    A 404 means the paper is not indexed. Other failures propagate in strict mode.
     """
     url = f"{HF_PAPERS_API}{arxiv_id}"
     req = urllib.request.Request(url, headers={"User-Agent": "PaperRadar/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception:
+            data = json.loads(resp.read())
+            if not isinstance(data, dict) or any(
+                not isinstance(data.get(k) or "", str) for k in ("githubRepo", "projectPage")
+            ):
+                raise ValueError(f"Invalid HF metadata for {arxiv_id}")
+            return data
+    except urllib.error.HTTPError as exc:
+        if strict and exc.code != 404:
+            raise
+        return {}
+    except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
-def enrich_with_hf_paper(paper: "Paper") -> None:
+def enrich_with_hf_paper(paper: "Paper", *, strict: bool = False) -> None:
     """
     Enrich a Paper object in-place with HF Papers code info.
     """
-    data = fetch_hf_paper_by_id(paper.arxiv_id)
+    data = fetch_hf_paper_by_id(paper.arxiv_id, strict=strict)
     if not data:
         return
 
@@ -179,11 +193,36 @@ def enrich_with_hf_paper(paper: "Paper") -> None:
         paper.project_url = data["projectPage"]
 
 
+def refresh_missing_links(db: dict[str, Paper]) -> int:
+    """Enrich existing records only. Do not reclassify, prune or change ranks."""
+    updated = 0
+    for paper in db.values():
+        if not paper.arxiv_id or paper.code_url:
+            continue
+        before = (paper.code_url, paper.hf_url, paper.project_url)
+        # The archive can contain hundreds of missing links. Pace the requests,
+        # retry transient failures and never publish a partial sweep on failure.
+        for attempt, delay in enumerate((0.5, 5, 30)):
+            time.sleep(delay)
+            try:
+                enrich_with_hf_paper(paper, strict=True)
+                break
+            except OSError as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429:
+                    raise
+                if attempt == 2:
+                    raise
+                print(f"[Links] Retrying {paper.arxiv_id} after {exc}")
+        if before != (paper.code_url, paper.hf_url, paper.project_url):
+            updated += 1
+    return updated
+
+
 # ─────────────────────────────────────────────
 # arXiv fetcher (fallback / bulk search)
 # ─────────────────────────────────────────────
 
-def _build_query_string(keywords: list[str]) -> str:
+def _build_query_string(keywords: list[str], days_back: Optional[int] = None) -> str:
     """
     Convert keyword list to arXiv search query string.
       - Multi-word keywords are quoted
@@ -199,13 +238,21 @@ def _build_query_string(keywords: list[str]) -> str:
         else:
             parts.append(kw)
     keyword_query = " OR ".join(parts)
-    return f"({keyword_query}) AND cat:cs.RO"
+    query = f"({keyword_query}) AND cat:cs.RO"
+    if days_back is not None:
+        if days_back <= 0:
+            raise ValueError("days_back must be positive")
+        # arXiv accepts UTC timestamps to the minute. Filter before the results cap.
+        end = datetime.datetime.now(datetime.timezone.utc)
+        start = end - datetime.timedelta(days=days_back)
+        query += f" AND submittedDate:[{start:%Y%m%d%H%M} TO {end:%Y%m%d%H%M}]"
+    return query
 
 
 def fetch_arxiv(
     keywords: list[str],
     max_results: int = 20,
-    days_back: int = 1,
+    days_back: Optional[int] = None,
     chunk_size: int = 3,
     delay_seconds: float = ARXIV_DEFAULT_DELAY_SECONDS,
     retry_attempts: int = ARXIV_DEFAULT_RETRIES,
@@ -214,9 +261,9 @@ def fetch_arxiv(
 ) -> list[dict]:
     """
     Search using the arxiv Python library.
-    Fetches max_results papers sorted by submission date (no date filter).
+    Fetches the latest max_results papers, optionally within a rolling UTC window.
     """
-    query = _build_query_string(keywords)
+    query = _build_query_string(keywords, days_back)
 
     for attempt in range(retry_attempts + 1):
         search_engine = arxiv.Search(
@@ -356,24 +403,57 @@ def _paper_from_dict(d: dict) -> Paper:
     return Paper(**d)
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    """Do not let json.loads silently discard duplicate records or fields."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _validate_paper(key: str, p: Paper) -> None:
+    """Apply the same field checks to stored records and new API responses."""
+    if not p.paper_id or p.paper_id == "arxiv:":
+        raise ValueError(f"missing paper ID in {key!r}")
+    for name, value in vars(p).items():
+        if name in ("matched_categories", "matched_keywords"):
+            valid = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        elif name in ("hf_rank", "score"):
+            valid = type(value) is int or (name == "hf_rank" and value is None)
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise ValueError(f"invalid {name} in {key!r}")
+
+
 def load_db(db_path: str = DB_DEFAULT_PATH) -> dict[str, Paper]:
     """
     Load JSON DB -> {paper_id: Paper}.
     Backward compatible: old DB keyed by arxiv_id is migrated to paper_id keys.
     """
     path = Path(db_path)
-    if not path.exists():
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(content, object_pairs_hook=_unique_object)
+        if not isinstance(raw, dict):
+            raise ValueError("expected a JSON object keyed by paper ID")
         result = {}
-        for _key, d in raw.items():
+        for key, d in raw.items():
+            if not isinstance(d, dict):
+                raise ValueError(f"invalid record {key!r}")
             p = _paper_from_dict(d)
+            _validate_paper(key, p)
+            if p.paper_id in result:
+                raise ValueError(f"duplicate paper ID in {key!r}")
             result[p.paper_id] = p
         return result
-    except Exception as e:
-        print(f"[WARN] DB load failed ({db_path}): {e} — starting with empty DB")
-        return {}
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"Invalid DB {path}: {exc}. Original file left untouched.") from exc
 
 
 def save_db(papers: dict[str, Paper], db_path: str = DB_DEFAULT_PATH) -> None:
@@ -382,8 +462,27 @@ def save_db(papers: dict[str, Paper], db_path: str = DB_DEFAULT_PATH) -> None:
     """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = {pid: _paper_to_dict(p) for pid, p in papers.items()}
-    path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    raw = {}
+    for pid, paper in papers.items():
+        _validate_paper(pid, paper)
+        if pid != paper.paper_id:
+            raise ValueError(f"DB key {pid!r} does not match paper ID {paper.paper_id!r}")
+        raw[pid] = _paper_to_dict(paper)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(raw, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if path.exists():
+            tmp_path.chmod(path.stat().st_mode & 0o777)
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def merge_into_db(
@@ -472,7 +571,7 @@ def merge_into_db(
     if max_hf_hot_only > 0:
         hf_only_papers = [
             p for p in merged.values()
-            if set(p.matched_categories) == {"HF-Hot"}
+            if not p.venue and set(p.matched_categories) == {"HF-Hot"}
         ]
         if len(hf_only_papers) > max_hf_hot_only:
             hf_only_sorted = sorted(
@@ -526,7 +625,9 @@ def load_config(config_path: str = "config.yaml") -> dict:
 # Core: collect & merge
 # ─────────────────────────────────────────────
 
-def collect_papers(config: dict, include_conferences: bool = False, **kwargs) -> tuple[
+def collect_papers(
+    config: dict, include_conferences: bool = False, *, days_back: Optional[int] = None,
+) -> tuple[
     dict[str, Paper],   # all papers (deduped), keyed by paper_id
     dict[str, int],     # hf_map
 ]:
@@ -573,6 +674,7 @@ def collect_papers(config: dict, include_conferences: bool = False, **kwargs) ->
         raw = fetch_arxiv(
             keywords,
             max_results=max_results_per_category,
+            days_back=days_back,
             delay_seconds=arxiv_delay_seconds,
             retry_attempts=arxiv_retry_attempts,
             page_size=arxiv_page_size,
@@ -868,6 +970,22 @@ def _limit_papers(papers: list[Paper], limit: int) -> list[Paper]:
     return papers if limit <= 0 else papers[:limit]
 
 
+def _hf_hot_papers(all_papers: dict[str, Paper], config: dict, limit: int) -> list[Paper]:
+    """Filter the HF section before truncation, keeping the original daily ranks."""
+    keywords = [
+        kw.strip().casefold() for kw in (config.get("hf_filter_keywords") or [])
+        if kw.strip()
+    ]
+    matches = []
+    for paper in all_papers.values():
+        if paper.hf_rank is None:
+            continue
+        text = f"{paper.title} {paper.abstract}".casefold()
+        if not keywords or any(kw in text for kw in keywords):
+            matches.append(paper)
+    return _limit_papers(sorted(matches, key=lambda p: p.hf_rank), limit)
+
+
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return slug or "section"
@@ -985,13 +1103,7 @@ def generate_markdown(
 
     # ── Section 1: HF Hot Papers
     lines.append("## 🔥 HuggingFace Hot Papers\n")
-    hf_papers = _limit_papers(
-        sorted(
-            [p for p in all_papers.values() if p.hf_rank is not None],
-            key=lambda p: p.hf_rank,
-        ),
-        max_hf,
-    )
+    hf_papers = _hf_hot_papers(all_papers, config, max_hf)
 
     if hf_papers:
         lines.append("<details><summary><b>HF Hot Papers (Click to expand)</b></summary>\n")
@@ -1094,13 +1206,7 @@ def generate_gitpage_markdown(
       - Badges (contributors / forks / stars / issues)
     """
     max_hf = _display_limit(config, "gitpage_max_hf_hot", 30)
-    hf_papers = _limit_papers(
-        sorted(
-            [p for p in all_papers.values() if p.hf_rank is not None],
-            key=lambda p: p.hf_rank,
-        ),
-        max_hf,
-    )
+    hf_papers = _hf_hot_papers(all_papers, config, max_hf)
     return _generate_gitpage_section_page(
         all_papers,
         config,
@@ -1266,61 +1372,76 @@ def write_gitpage_markdowns(
 # Entry point
 # ─────────────────────────────────────────────
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="PaperRadar: robotics paper tracker")
     parser.add_argument("--config",     default="config.yaml",       help="config YAML path")
     parser.add_argument("--output",     default="README.md",         help="README output path")
     parser.add_argument("--gitpage",    default="docs/index.md",     help="GitPage output path")
     parser.add_argument("--db",         default="docs/papers_db.json", help="cumulative DB JSON path")
-    parser.add_argument("--days",       type=int, default=1,         help="days back to collect")
+    parser.add_argument(
+        "--days", type=int, metavar="N",
+        help="limit arXiv category searches to the last N days (default: no date filter)",
+    )
     parser.add_argument("--max-per-cat",type=int, default=50,        help="max papers per category")
     parser.add_argument("--no-gitpage", action="store_true",         help="skip GitPage generation")
     parser.add_argument("--reset-db",   action="store_true",         help="reset DB and collect fresh")
     parser.add_argument("--conferences",action="store_true",         help="include conference papers (OpenReview/CVF/RSS)")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--update-paper-links", "--update_paper_links", action="store_true",
+        help="refresh missing code links in the existing DB without collecting or pruning",
+    )
+    args = parser.parse_args(argv)
+    if args.days is not None and args.days <= 0:
+        parser.error("--days must be positive")
+    if args.max_per_cat <= 0:
+        parser.error("--max-per-cat must be positive")
+    if args.update_paper_links and (args.reset_db or args.conferences or args.days is not None):
+        parser.error("--update-paper-links cannot be combined with --reset-db, --conferences or --days")
 
     config = load_config(args.config)
+    # Validate the existing DB before network requests or any writes.
+    db = {} if args.reset_db else load_db(args.db)
+    print(f"[DB] Starting with {len(db)} papers")
 
-    # ── Step 1: Collect new papers
-    print("\n[Step 1] Collecting new papers...")
-    today_papers, hf_map = collect_papers(
-        config, include_conferences=args.conferences, days_back=args.days,
-    )
-
-    # ── Step 2: Load DB (or reset)
-    if args.reset_db:
-        print("[Step 2] DB reset (--reset-db flag)")
-        db = {}
+    if args.update_paper_links:
+        if not db:
+            parser.error("--update-paper-links requires an existing nonempty DB")
+        updated = refresh_missing_links(db)
+        print(f"[Links] Updated {updated} of {len(db)} papers")
+        if not updated:
+            return
+        # Stored ranks span multiple days. Never use them as today's rankings.
+        hf_map = fetch_hf_daily(limit=int(config.get("settings", {}).get("hf_daily_limit", 50)))
+        if not hf_map:
+            save_db(db, args.db)
+            print("[Links] No fresh HF ranking. Saved links, leaving pages for the next daily run.")
+            return
     else:
-        print(f"[Step 2] Loading DB: {args.db}")
-        db = load_db(args.db)
-        print(f"         Existing DB: {len(db)} papers")
+        today_papers, hf_map = collect_papers(
+            config, include_conferences=args.conferences, days_back=args.days,
+        )
+        db = merge_into_db(
+            db,
+            today_papers,
+            max_per_category=args.max_per_cat,
+            max_hf_hot_only=int(config.get("retention", {}).get("hf_hot_only_max", 200)),
+        )
 
-    # ── Step 3: Merge new papers into DB + prune overflow
-    max_hf_hot_only = int(config.get("retention", {}).get("hf_hot_only_max", 200))
-    print(f"[Step 3] Merging... (max {args.max_per_cat} per category)")
-    db = merge_into_db(
-        db,
-        today_papers,
-        max_per_category=args.max_per_cat,
-        max_hf_hot_only=max_hf_hot_only,
-    )
-    print(f"         After merge: {len(db)} papers")
-
-    # ── Step 4: Save DB
     save_db(db, args.db)
-    print(f"[Step 4] DB saved: {args.db}")
+    print(f"[DB] Saved {len(db)} papers to {args.db}")
 
-    # ── Step 5: Prepare display papers (refresh HF rank to today)
+    # Prepare display papers (refresh HF rank to today)
     display_papers = get_display_papers(db, hf_map)
 
     # ── Statistics
     total      = len(display_papers)
-    hf_count   = sum(1 for p in display_papers.values() if p.hf_rank is not None)
+    hf_count   = len(_hf_hot_papers(display_papers, config, limit=0))
     multi_cat  = sum(1 for p in display_papers.values() if len(p.matched_categories) > 1)
     code_count = sum(1 for p in display_papers.values() if p.code_url)
     cat_stats  = {}
     for p in display_papers.values():
+        if p.venue:
+            continue
         for cat in p.matched_categories:
             if cat != "HF-Hot":
                 cat_stats[cat] = cat_stats.get(cat, 0) + 1
@@ -1330,8 +1451,11 @@ def main():
     print(f"[Stats] Multi-category    : {multi_cat}")
     print(f"[Stats] With code links   : {code_count}")
     for cat, cnt in sorted(cat_stats.items()):
-        bar = "█" * int(cnt / args.max_per_cat * 20)
-        print(f"[Stats]   {cat:<18} {cnt:>3}/{args.max_per_cat}  {bar}")
+        if args.update_paper_links:
+            print(f"[Stats]   {cat:<18} {cnt:>3}")
+        else:
+            bar = "█" * int(cnt / args.max_per_cat * 20)
+            print(f"[Stats]   {cat:<18} {cnt:>3}/{args.max_per_cat}  {bar}")
 
     # ── Generate README.md
     readme_md = generate_markdown(display_papers, hf_map, config)

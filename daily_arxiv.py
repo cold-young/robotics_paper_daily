@@ -7,7 +7,6 @@ import logging
 import argparse
 import datetime
 import requests
-import subprocess
 
 logging.basicConfig(
     format="[%(asctime)s %(levelname)s] %(message)s",
@@ -476,14 +475,17 @@ if __name__ == "__main__":
         help="whether to update paper links etc.",
     )
     args = parser.parse_args()
-    config = load_config(args.config_path)
-    config = {**config, "update_paper_links": args.update_paper_links}
-    demo(**config)
-
-    try:
-        subprocess.run(["git", "add", "."], check=True)
-        subprocess.run(["git", "commit", "-m", "commit"], check=True)
-        subprocess.run(["git", "push", "-u", "origin", "main"], check=True)
-        print("Git commands executed successfully.")
-    except subprocess.CalledProcessError as e:
-        pass
+    # Forward current configs to the maintained implementation. Git writes
+    # belong to the workflow, never to the data collector.
+    with open(args.config_path, encoding="utf-8") as stream:
+        current = "categories" in yaml.safe_load(stream)
+    if current:
+        import paper_radar
+        argv = ["--config", args.config_path, "--max-per-cat", "200"]
+        if args.update_paper_links:
+            argv.append("--update-paper-links")
+        paper_radar.main(argv)
+    else:
+        config = load_config(args.config_path)
+        config["update_paper_links"] = args.update_paper_links
+        demo(**config)

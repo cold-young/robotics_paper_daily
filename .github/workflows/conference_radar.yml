@@ -10,6 +10,10 @@ on:
         description: "years"
         required: false
 
+concurrency:
+  group: paper-radar-db-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   collect:
     runs-on: ubuntu-latest
@@ -19,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -72,4 +78,4 @@ jobs:
           git add README.md docs
           TOTAL=$(python3 -c "import json; print(len(json.load(open('docs/papers_db.json'))))" 2>/dev/null || echo "?")
           git diff --cached --quiet || git commit -m "📚 Conference update $(date +'%Y.%m.%d') — ${TOTAL} papers"
-          git push || echo "Nothing to push"
+          git push
